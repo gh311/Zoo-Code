@@ -418,23 +418,20 @@ describe("GeminiHandler", () => {
 			"IMAGE_PROHIBITED_CONTENT",
 			"IMAGE_RECITATION",
 			"IMAGE_OTHER",
-		])(
-			"surfaces blocked finish reason %s as an error naming the stop (issue #676)",
-			async (finishReason) => {
-				mockGenerateContentStream.mockResolvedValue(
-					asyncStreamFrom([
-						{
-							candidates: [{ finishReason, content: { parts: [] }, finishMessage: "blocked by policy" }],
-						},
-						{ usageMetadata: { promptTokenCount: 42, candidatesTokenCount: 3 } },
-					]),
-				)
+		])("surfaces blocked finish reason %s as an error naming the stop (issue #676)", async (finishReason) => {
+			mockGenerateContentStream.mockResolvedValue(
+				asyncStreamFrom([
+					{
+						candidates: [{ finishReason, content: { parts: [] }, finishMessage: "blocked by policy" }],
+					},
+					{ usageMetadata: { promptTokenCount: 42, candidatesTokenCount: 3 } },
+				]),
+			)
 
-				await expect(collectStream(handler.createMessage(systemPrompt, blockedMessages))).rejects.toThrow(
-					BLOCKED_FINISH_REASON_MESSAGE,
-				)
-			},
-		)
+			await expect(collectStream(handler.createMessage(systemPrompt, blockedMessages))).rejects.toThrow(
+				BLOCKED_FINISH_REASON_MESSAGE,
+			)
+		})
 
 		it("yields the blocked-stop usage once and carries it on the error (issue #676)", async () => {
 			mockGenerateContentStream.mockResolvedValue(
@@ -456,9 +453,7 @@ describe("GeminiHandler", () => {
 
 			// Task records usage from the error only, once. The yielded copy can
 			// drop in its read-ahead loop, so the error must carry the same usage.
-			const usageChunks = chunks.filter(
-				(chunk) => (chunk as { type?: string }).type === "usage",
-			)
+			const usageChunks = chunks.filter((chunk) => (chunk as { type?: string }).type === "usage")
 			expect(usageChunks).toHaveLength(1)
 			expect(caught).toBeInstanceOf(Error)
 			expect((caught as { usage?: { inputTokens: number; outputTokens: number } }).usage).toMatchObject({
@@ -472,6 +467,18 @@ describe("GeminiHandler", () => {
 				asyncStreamFrom([
 					{ candidates: [{ content: { parts: [{ text: "Done" }] } }] },
 					{ candidates: [{ finishReason: "OTHER", content: { parts: [] } }] },
+					{ usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 } },
+				]),
+			)
+
+			const chunks = await collectStream(handler.createMessage(systemPrompt, blockedMessages))
+			expect(chunks).toContainEqual({ type: "text", text: "Done" })
+		})
+
+		it("does not surface OTHER when the same chunk carries text (issue #676 guard)", async () => {
+			mockGenerateContentStream.mockResolvedValue(
+				asyncStreamFrom([
+					{ candidates: [{ finishReason: "OTHER", content: { parts: [{ text: "Done" }] } }] },
 					{ usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 } },
 				]),
 			)

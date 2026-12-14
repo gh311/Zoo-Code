@@ -468,18 +468,6 @@ export class GeminiHandler extends BaseProvider implements SingleCompletionHandl
 				// Track the final structured response (per SDK pattern: candidate.finishReason)
 				if (chunk.candidates && chunk.candidates[0]?.finishReason) {
 					finalResponse = chunk as { responseId?: string }
-					// A blocked stop ends with empty content by design. Record it
-					// so the loop end can surface it instead of a silent empty (#676).
-					// The catch-all OTHER can end a complete response. Surface it
-					// only when no content reached the consumer.
-					const finishReason = chunk.candidates[0].finishReason
-					if (
-						isBlockedFinishReason(finishReason) ||
-						(isCatchAllFinishReason(finishReason) && !yieldedContent)
-					) {
-						blockedFinishReason = finishReason
-						blockedFinishMessage = chunk.candidates[0].finishMessage
-					}
 				}
 				// A prompt block returns no candidates. Record it the same way.
 				if (chunk.promptFeedback && isBlockedPromptReason(chunk.promptFeedback.blockReason)) {
@@ -570,6 +558,17 @@ export class GeminiHandler extends BaseProvider implements SingleCompletionHandl
 				if (chunk.usageMetadata) {
 					lastUsageMetadata = chunk.usageMetadata
 				}
+
+				// Record a blocked stop only after this chunk yields its parts.
+				// The finish reason sits on the same chunk as the last parts.
+				// A blocked stop ends with empty content by design. The catch-all
+				// OTHER can end a complete response, so it counts only when no
+				// content reached the consumer (any chunk, this one included).
+				const finishReason = chunk.candidates?.[0]?.finishReason
+				if (isBlockedFinishReason(finishReason) || (isCatchAllFinishReason(finishReason) && !yieldedContent)) {
+					blockedFinishReason = finishReason
+					blockedFinishMessage = chunk.candidates?.[0]?.finishMessage
+				}
 			}
 
 			// An aborted request must surface as an AbortError, not as a normal
@@ -616,7 +615,9 @@ export class GeminiHandler extends BaseProvider implements SingleCompletionHandl
 			// The usage chunk above can drop in the consumer read-ahead loop.
 			// Carry the same usage on the error so Task records it once (#676).
 			if (blockedFinishReason) {
-				const detail = blockedFinishMessage ? ` (${blockedFinishReason}: ${blockedFinishMessage})` : ` (${blockedFinishReason})`
+				const detail = blockedFinishMessage
+					? ` (${blockedFinishReason}: ${blockedFinishMessage})`
+					: ` (${blockedFinishReason})`
 				throw new BlockedFinishReasonError(
 					`${BLOCKED_FINISH_REASON_MESSAGE}${detail}`,
 					lastUsageMetadata

@@ -1,16 +1,23 @@
 ---- MODULE GeminiFinishReason ----
 \* Source: GeminiHandler.createMessage reads candidate.finishReason and
 \*   promptFeedback.blockReason per chunk. It yields usage, then throws.
+\*   The stop check runs after the chunk yields its parts. The catch-all
+\*   OTHER counts only when no content reached the consumer.
 \* Sink: Task.attemptApiRequest first-chunk ask and the consumer loop
 \*   usage recording in Task.ts.
 \* Failure: a blocked finish reason ends with no content chunks. The provider
 \*   yields usage only. Task reports the model response as empty.
 \* Failure: a blocked finish reason keeps its usage off the request row, or
 \*   counts it twice (once from the stream, once from the error).
-\* Invariants: FilterStopSurfaced, NoSilentEmpty, UsageRecorded.
-\* Expected before the run: Raw fails all three invariants.
+\* Failure: a catch-all OTHER stop follows delivered content. The provider
+\*   throws after the content. Task masks the complete answer as a failure.
+\* Invariants: FilterStopSurfaced, NoSilentEmpty, UsageRecorded,
+\*   CatchAllGuarded.
+\* Expected before the run: Raw fails the first three invariants.
+\*   CatchAllGuarded holds in both modes (it is the guard invariant).
 \* Replay: the provider test drives SAFETY with empty parts into createMessage.
 \*   The unfixed stream yields usage only. Task then shows the empty error.
+\*   The OTHER-with-text test drives the same-chunk order on the real handler.
 \* Result: GeminiFinishReason.cfg (fixed) passes. Raw fails. See check.sh.
 \* Cost: each run is under 5 seconds by design. Agent time is not measured.
 \* Not modeled: candidate index and tool-part errors.
@@ -40,11 +47,13 @@ Init ==
 \* The provider loop ends. Fixed mode surfaces a blocked stop as an error.
 \* Raw mode drops the finish reason. The usage chunk still reaches Task.
 \* A clean stop with no content stays silent in both modes. Task retries it.
+\* The catch-all surfaces only with no content (any chunk, final included).
 End ==
     /\ ~ended
     /\ ended' = TRUE
     /\ surfaced' = IF Mode = "fixed"
                   THEN finish = "blocked"
+                       \/ (finish = "other_error" /\ ~content)
                   ELSE FALSE
     /\ recorded' = IF Mode = "fixed" THEN usage ELSE FALSE
     /\ silent' = ~surfaced' /\ ~content /\ finish # "other_error"
@@ -58,4 +67,6 @@ NoSilentEmpty == ended /\ finish = "blocked" => ~silent
 \* Safety Rule 3: delivered usage reaches the request row after the end.
 Ended == ended /\ finish # "other_error"
 UsageRecorded == Ended => recorded = usage
+\* Safety Rule 4: a catch-all stop after content never masks the answer.
+CatchAllGuarded == ended /\ finish = "other_error" /\ content => ~surfaced
 ====
