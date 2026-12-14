@@ -20,6 +20,7 @@ import { t } from "i18next"
 import type { ApiHandlerCreateMessageMetadata } from "../../index"
 import { GeminiHandler } from "../gemini"
 import { asyncStreamFrom, collectStream } from "../../../test-utils/stream"
+import { BLOCKED_FINISH_REASON_MESSAGE } from "../../providers/utils/gemini-finish-reason"
 import { makeCreateMessageMetadata } from "../../../test-utils/api"
 import { flushMacrotasks } from "../../../test-utils/timers"
 import { withSettleGuard } from "../../../test-utils/settle-guard"
@@ -396,6 +397,111 @@ describe("GeminiHandler", () => {
 			const stream = handler.createMessage(systemPrompt, mockMessages)
 
 			await expect(collectStream(stream)).rejects.toThrow()
+		})
+
+		// Issue #676: a blocked finish reason ends the stream with no content.
+		// The SDK documents empty content for a SAFETY stop. The provider must
+		// surface the stop as an error so Task asks instead of retrying silent.
+		const blockedMessages: Anthropic.Messages.MessageParam[] = [{ role: "user", content: "Write code" }]
+
+		it.each(["SAFETY", "RECITATION", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "LANGUAGE", "OTHER"])(
+			"surfaces blocked finish reason %s as an error naming the stop (issue #676)",
+			async (finishReason) => {
+				mockGenerateContentStream.mockResolvedValue(
+					asyncStreamFrom([
+						{
+							candidates: [{ finishReason, content: { parts: [] }, finishMessage: "blocked by policy" }],
+						},
+						{ usageMetadata: { promptTokenCount: 42, candidatesTokenCount: 3 } },
+					]),
+				)
+
+				await expect(collectStream(handler.createMessage(systemPrompt, blockedMessages))).rejects.toThrow(
+					BLOCKED_FINISH_REASON_MESSAGE,
+				)
+			},
+		)
+
+		it("records blocked-stop usage on the thrown error (issue #676)", async () => {
+			mockGenerateContentStream.mockResolvedValue(
+				asyncStreamFrom([
+					{ candidates: [{ finishReason: "SAFETY", content: { parts: [] } }] },
+					{ usageMetadata: { promptTokenCount: 42, candidatesTokenCount: 3 } },
+				]),
+			)
+
+			let caught: unknown
+			try {
+				await collectStream(handler.createMessage(systemPrompt, blockedMessages))
+			} catch (error) {
+				caught = error
+			}
+
+			expect(caught).toBeInstanceOf(Error)
+			expect((caught as { usage?: { inputTokens: number; outputTokens: number } }).usage).toMatchObject({
+				inputTokens: 42,
+				outputTokens: 3,
+			})
+		})
+
+		it("does not surface a clean STOP with text (issue #676 guard)", async () => {
+			mockGenerateContentStream.mockResolvedValue(
+				asyncStreamFrom([
+					{ candidates: [{ finishReason: "STOP", content: { parts: [{ text: "Done" }] } }] },
+					{ usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 } },
+				]),
+			)
+
+			const chunks = await collectStream(handler.createMessage(systemPrompt, blockedMessages))
+			expect(chunks).toContainEqual({ type: "text", text: "Done" })
+		})
+
+		it("keeps a silent empty end on a clean STOP (issue #676 guard)", async () => {
+			mockGenerateContentStream.mockResolvedValue(
+				asyncStreamFrom([
+					{ candidates: [{ finishReason: "STOP", content: { parts: [] } }] },
+					{ usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 } },
+				]),
+			)
+
+			const chunks = await collectStream(handler.createMessage(systemPrompt, blockedMessages))
+			expect(chunks.some((chunk) => chunk.type === "text")).toBe(false)
+		})
+
+		it("surfaces the blocked stop when content was already delivered (issue #676)", async () => {
+			mockGenerateContentStream.mockResolvedValue(
+				asyncStreamFrom([
+					{ candidates: [{ content: { parts: [{ text: "partial" }] } }] },
+					{ candidates: [{ finishReason: "SAFETY", content: { parts: [] } }] },
+					{ usageMetadata: { promptTokenCount: 42, candidatesTokenCount: 3 } },
+				]),
+			)
+
+			const chunks: unknown[] = []
+			let caught: unknown
+			try {
+				for await (const chunk of handler.createMessage(systemPrompt, blockedMessages)) {
+					chunks.push(chunk)
+				}
+			} catch (error) {
+				caught = error
+			}
+
+			expect(chunks).toContainEqual({ type: "text", text: "partial" })
+			expect(caught).toBeInstanceOf(Error)
+			expect((caught as Error).message).toContain(BLOCKED_FINISH_REASON_MESSAGE)
+		})
+
+		it("does not surface MAX_TOKENS as a blocked stop (issue #676 guard)", async () => {
+			mockGenerateContentStream.mockResolvedValue(
+				asyncStreamFrom([
+					{ candidates: [{ finishReason: "MAX_TOKENS", content: { parts: [{ text: "cut" }] } }] },
+					{ usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 } },
+				]),
+			)
+
+			const chunks = await collectStream(handler.createMessage(systemPrompt, blockedMessages))
+			expect(chunks).toContainEqual({ type: "text", text: "cut" })
 		})
 	})
 

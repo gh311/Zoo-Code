@@ -36,6 +36,11 @@ import {
 } from "./utils/abort-signal"
 import { RequestConfigBuilder } from "./config-builder/request-config-builder"
 import { createTimeoutError } from "./utils/request-timeout"
+import {
+	BLOCKED_FINISH_REASON_MESSAGE,
+	BlockedFinishReasonError,
+	isBlockedFinishReason,
+} from "./utils/gemini-finish-reason"
 
 type GeminiHandlerOptions = ApiHandlerOptions & {
 	isVertex?: boolean
@@ -441,6 +446,8 @@ export class GeminiHandler extends BaseProvider implements SingleCompletionHandl
 			let lastUsageMetadata: GenerateContentResponseUsageMetadata | undefined
 			let pendingGroundingMetadata: GroundingMetadata | undefined
 			let finalResponse: { responseId?: string } | undefined
+			let blockedFinishReason: string | undefined
+			let blockedFinishMessage: string | undefined
 
 			// Gemini provides no call ID, so one is synthesized here. The
 			// request-unique component keeps persisted pending-action IDs (#1714)
@@ -458,6 +465,12 @@ export class GeminiHandler extends BaseProvider implements SingleCompletionHandl
 				// Track the final structured response (per SDK pattern: candidate.finishReason)
 				if (chunk.candidates && chunk.candidates[0]?.finishReason) {
 					finalResponse = chunk as { responseId?: string }
+					// A blocked stop ends with empty content by design. Record it
+					// so the loop end can surface it instead of a silent empty (#676).
+					if (isBlockedFinishReason(chunk.candidates[0].finishReason)) {
+						blockedFinishReason = chunk.candidates[0].finishReason
+						blockedFinishMessage = chunk.candidates[0].finishMessage
+					}
 				}
 				// Process candidates and their parts to separate thoughts from content
 				if (chunk.candidates && chunk.candidates.length > 0) {
@@ -581,7 +594,38 @@ export class GeminiHandler extends BaseProvider implements SingleCompletionHandl
 					}),
 				}
 			}
+
+			// A blocked stop must surface as an error, not a silent empty stream.
+			// Yielded usage above already reached Task. Carry it on the error too
+			// so a first-chunk stop still records it before the ask (#676).
+			if (blockedFinishReason) {
+				const detail = blockedFinishMessage ? ` (${blockedFinishReason}: ${blockedFinishMessage})` : ` (${blockedFinishReason})`
+				throw new BlockedFinishReasonError(
+					`${BLOCKED_FINISH_REASON_MESSAGE}${detail}`,
+					lastUsageMetadata
+						? {
+								type: "usage",
+								inputTokens: lastUsageMetadata.promptTokenCount ?? 0,
+								outputTokens: lastUsageMetadata.candidatesTokenCount ?? 0,
+								cacheReadTokens: lastUsageMetadata.cachedContentTokenCount,
+								reasoningTokens: lastUsageMetadata.thoughtsTokenCount,
+								totalCost: this.calculateCost({
+									info,
+									inputTokens: lastUsageMetadata.promptTokenCount ?? 0,
+									outputTokens: lastUsageMetadata.candidatesTokenCount ?? 0,
+									cacheReadTokens: lastUsageMetadata.cachedContentTokenCount,
+									reasoningTokens: lastUsageMetadata.thoughtsTokenCount,
+								}),
+							}
+						: undefined,
+				)
+			}
 		} catch (error) {
+			// A blocked stop is a provider outcome, not a transport failure.
+			// Rethrow it unchanged so Task can ask before any resend (#676).
+			if (error instanceof BlockedFinishReasonError) {
+				throw error
+			}
 			// Aborted request: covers both the external signal and SDK-native
 			// abort errors that may surface before the signal flag propagates.
 			if (isRequestAborted(error, metadata?.abortSignal)) {

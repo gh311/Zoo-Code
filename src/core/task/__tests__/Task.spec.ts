@@ -41,6 +41,10 @@ import { convertToOpenAiMessages } from "../../../api/transform/openai-format"
 import { toolResultsMessage } from "../../../test-utils/thought-signature"
 import * as timeoutConfig from "../../../api/providers/utils/timeout-config"
 import { OutputTokenLimitError } from "../../../api/providers/utils/output-token-limit-error"
+import {
+	BLOCKED_FINISH_REASON_MESSAGE,
+	BlockedFinishReasonError,
+} from "../../../api/providers/utils/gemini-finish-reason"
 import { ContextProxy } from "../../config/ContextProxy"
 import { parseMentions } from "../../mentions"
 import { MultiSearchReplaceDiffStrategy } from "../../diff/strategies/multi-search-replace"
@@ -700,6 +704,112 @@ describe("Cline", () => {
 			await task.recursivelyMakeClineRequests([{ type: "text", text: "long request" }])
 
 			expect(attemptApiRequestSpy.mock.calls.slice(0, 2).map(([retryAttempt]) => retryAttempt)).toEqual([0, 0])
+		})
+	})
+
+	// Issue #676: a Gemini blocked finish reason surfaces as an error. Task
+	// must ask before any resend, even with auto-approval on.
+	describe("gemini blocked finish reason (issue #676)", () => {
+		const blockedUsage = { type: "usage", inputTokens: 42, outputTokens: 3, totalCost: 0 } as const
+
+		async function* blockedStream(): AsyncGenerator<ApiStreamChunk> {
+			yield* []
+			throw new BlockedFinishReasonError(BLOCKED_FINISH_REASON_MESSAGE, blockedUsage)
+		}
+
+		async function createAutoApprovedTask() {
+			vi.spyOn(mockProvider, "getState").mockResolvedValue(
+				providerStateWith({ autoApprovalEnabled: true, requestDelaySeconds: 0 }),
+			)
+			const task = new Task({
+				provider: mockProvider,
+				apiConfiguration: mockApiConfig,
+				task: "test task",
+				startTask: false,
+			})
+			vi.spyOn(task.diffViewProvider, "reset").mockResolvedValue(undefined)
+			vi.spyOn(getTaskTestAccess(task), "safeEnsureModelFetched").mockResolvedValue(stubModelInfo)
+			vi.spyOn(getTaskTestAccess(task), "presentAssistantMessageSafe").mockImplementation(() => {})
+			return task
+		}
+
+		it("asks once instead of auto-retrying, even with auto-approval", async () => {
+			const task = await createAutoApprovedTask()
+			const askSpy = vi
+				.spyOn(task, "ask")
+				.mockResolvedValue({ response: "noButtonClicked" } satisfies TaskAskResult)
+			const backoffSpy = vi.spyOn(getTaskTestAccess(task), "backoffAndAnnounce")
+			const attemptApiRequestSpy = vi.spyOn(task, "attemptApiRequest").mockImplementation(() => blockedStream())
+
+			await task.recursivelyMakeClineRequests([{ type: "text", text: "write code" }])
+
+			expect(attemptApiRequestSpy).toHaveBeenCalledOnce()
+			expect(backoffSpy).not.toHaveBeenCalled()
+			expect(askSpy).toHaveBeenCalledWith("api_req_failed", expect.stringContaining(BLOCKED_FINISH_REASON_MESSAGE))
+		})
+
+		it("shows no empty-response error for a blocked stop", async () => {
+			const task = await createAutoApprovedTask()
+			vi.spyOn(task, "ask").mockResolvedValue({ response: "noButtonClicked" } satisfies TaskAskResult)
+			const saySpy = vi.spyOn(task, "say")
+			vi.spyOn(task, "attemptApiRequest").mockImplementation(() => blockedStream())
+
+			await task.recursivelyMakeClineRequests([{ type: "text", text: "write code" }])
+
+			expect(saySpy).not.toHaveBeenCalledWith("error", "MODEL_NO_ASSISTANT_MESSAGES")
+		})
+
+		it("records blocked-stop usage on the request row", async () => {
+			const task = await createAutoApprovedTask()
+			vi.spyOn(task, "ask").mockResolvedValue({ response: "noButtonClicked" } satisfies TaskAskResult)
+			vi.spyOn(task, "attemptApiRequest").mockImplementation(() => blockedStream())
+
+			await task.recursivelyMakeClineRequests([{ type: "text", text: "write code" }])
+
+			const apiReqRow = task.clineMessages.find((message) => message.say === "api_req_started")
+			expect(apiReqRow?.text).toContain('"tokensIn":42')
+			expect(apiReqRow?.text).toContain('"tokensOut":3')
+		})
+
+		it("retries from a fresh attempt count when the user confirms", async () => {
+			const task = await createAutoApprovedTask()
+			vi.spyOn(task, "ask").mockResolvedValue({ response: "yesButtonClicked" } satisfies TaskAskResult)
+			const attemptApiRequestSpy = vi
+				.spyOn(task, "attemptApiRequest")
+				.mockImplementationOnce(() => blockedStream())
+				.mockImplementationOnce(() => asyncStreamFrom<ApiStreamChunk>([{ type: "text", text: "done" }]))
+				.mockImplementation(() => {
+					throw new Error("stop after retry response")
+				})
+
+			await task.recursivelyMakeClineRequests([{ type: "text", text: "write code" }])
+
+			expect(attemptApiRequestSpy.mock.calls.slice(0, 2).map(([retryAttempt]) => retryAttempt)).toEqual([0, 0])
+		})
+
+		it("asks before any resend through the real first-chunk branch", async () => {
+			const task = await createAutoApprovedTask()
+			vi.spyOn(getTaskTestAccess(task), "getSystemPrompt").mockResolvedValue("mock system prompt")
+			const askSpy = vi
+				.spyOn(task, "ask")
+				.mockResolvedValue({ response: "noButtonClicked" } satisfies TaskAskResult)
+			const backoffSpy = vi.spyOn(getTaskTestAccess(task), "backoffAndAnnounce")
+			let createCalls = 0
+			vi.spyOn(task.api, "createMessage").mockImplementation(() => {
+				createCalls++
+				return blockedStream()
+			})
+
+			const drain = async () => {
+				for await (const _chunk of task.attemptApiRequest(0)) {
+					// Consume until the blocked error surfaces.
+				}
+			}
+			await expect(drain()).rejects.toThrow("API request failed")
+
+			expect(createCalls).toBe(1)
+			expect(backoffSpy).not.toHaveBeenCalled()
+			expect(askSpy).toHaveBeenCalledWith("api_req_failed", expect.stringContaining(BLOCKED_FINISH_REASON_MESSAGE))
 		})
 	})
 

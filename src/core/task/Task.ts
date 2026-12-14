@@ -67,6 +67,7 @@ import { disposeApiHandler } from "../../api/dispose-api-handler"
 import { ApiStream, GroundingSource } from "../../api/transform/stream"
 import { maybeRemoveImageBlocks } from "../../api/transform/image-cleaning"
 import { OutputTokenLimitError } from "../../api/providers/utils/output-token-limit-error"
+import { isBlockedFinishReasonError } from "../../api/providers/utils/gemini-finish-reason"
 
 // shared
 import { findLast, findLastIndex } from "../../shared/array"
@@ -4777,6 +4778,18 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 					// so this settles as soon as the aborted stream does.
 					Promise.resolve(stream.return?.(undefined)).catch(() => {})
 
+					// A blocked stop carries its usage on the error. The loop reads
+					// the next chunk before it processes one, so record it here.
+					if (isBlockedFinishReasonError(error) && error.usage) {
+						inputTokens += error.usage.inputTokens
+						outputTokens += error.usage.outputTokens
+						cacheWriteTokens += error.usage.cacheWriteTokens ?? 0
+						cacheWrite1hTokens += error.usage.cacheWrite1hTokens ?? 0
+						cacheWrite12hTokens += error.usage.cacheWrite12hTokens ?? 0
+						cacheReadTokens += error.usage.cacheReadTokens ?? 0
+						totalCost = error.usage.totalCost
+					}
+
 					// Abandoned happens when extension is no longer waiting for the
 					// Cline instance to finish aborting (error is thrown here when
 					// any function in the for loop throws due to this.abort).
@@ -4861,9 +4874,9 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 								retryAttempt: 0,
 							})
 							continue
-						} else if (error instanceof OutputTokenLimitError) {
-							// Truncation repeats on an identical request, so never auto-retry it
-							// (even with auto-approval); let the user decide once.
+						} else if (error instanceof OutputTokenLimitError || isBlockedFinishReasonError(error)) {
+							// Truncation or a blocked stop repeats on an identical request,
+							// so never auto-retry it (even with auto-approval); ask once (#676).
 							const { response } = await this.ask("api_req_failed", rawErrorMessage)
 
 							if (response !== "yesButtonClicked") {
@@ -6177,6 +6190,26 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			}
 
 			// note that this api_req_failed ask is unique in that we only present this option if the api hasn't streamed any content yet (ie it fails on the first chunk due), as it would allow them to hit a retry button. However if the api failed mid-stream, it could be in any arbitrary state where some tools may have executed, so that error is handled differently and requires cancelling the task entirely.
+			// A blocked stop before the first chunk must not auto-retry under
+			// auto-approval: the same request can stop again, so ask first (#676).
+			if (isBlockedFinishReasonError(error)) {
+				if (error.usage) {
+					yield error.usage
+				}
+
+				const { response } = await this.ask("api_req_failed", error.message)
+
+				if (response !== "yesButtonClicked") {
+					throw new Error("API request failed")
+				}
+
+				await this.say("api_req_retried")
+
+				yield* this.attemptApiRequest(0, retryOptions)
+
+				return
+			}
+
 			if (autoApprovalEnabled) {
 				// Apply shared exponential backoff and countdown UX
 				await this.backoffAndAnnounce(retryAttempt, error)
