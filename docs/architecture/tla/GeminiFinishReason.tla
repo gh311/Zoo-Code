@@ -14,15 +14,17 @@
 \* Invariants: FilterStopSurfaced, NoSilentEmpty, UsageRecorded,
 \*   CatchAllGuarded.
 \* Expected before the run: Raw fails the first three invariants.
-\*   CatchAllGuarded holds in both modes (it is the guard invariant).
+\*   Eager fails CatchAllGuarded only (the sabotage mode). Both
+\*   sabotage cfgs list all four invariants. fixed lists all four too.
 \* Replay: the provider test drives SAFETY with empty parts into createMessage.
 \*   The unfixed stream yields usage only. Task then shows the empty error.
 \*   The OTHER-with-text test drives the same-chunk order on the real handler.
 \* Result: GeminiFinishReason.cfg (fixed) passes (28 distinct states).
-\*   Raw fails (22 states). check.sh stops DFS at the first violation.
-\*   The fixed count is 28, not 40: TLC merges end states that share
-\*   (finish, content, usage, ended=..., surfaced, recorded, silent)
-\*   across the two Init source states for 12 of the 20 tuples.
+\*   Raw fails (22 states). Eager fails (22 states). check.sh stops
+\*   DFS at the first violation, so sabotage counts are run prefixes.
+\*   The fixed count is 28, not 40: each Init tuple has two End
+\*   successors that differ only in silent. TLC merges the pair when
+\*   silent takes the same value, so 12 tuples yield one end state.
 \* Cost: each run is under 5 seconds by design. Agent time is not measured.
 \* Not modeled: candidate index and tool-part errors.
 \* Code check: gemini.spec.ts and Task.spec.ts prove the surfaced stop and
@@ -55,10 +57,12 @@ Init ==
 End ==
     /\ ~ended
     /\ ended' = TRUE
-    /\ surfaced' = IF Mode = "fixed"
-                  THEN finish = "blocked"
-                       \/ (finish = "other_error" /\ ~content)
-                  ELSE FALSE
+    /\ surfaced' = (IF Mode = "fixed"
+                     THEN finish = "blocked"
+                          \/ (finish = "other_error" /\ ~content)
+                     ELSE IF Mode = "eager"
+                          THEN finish = "blocked" \/ finish = "other_error"
+                          ELSE FALSE)
     /\ recorded' = IF Mode = "fixed" THEN usage ELSE FALSE
     /\ silent' = ~surfaced' /\ ~content /\ finish # "other_error"
     /\ UNCHANGED <<finish, content, usage>>

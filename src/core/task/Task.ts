@@ -4158,6 +4158,9 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 				let inputTokens = 0
 				let outputTokens = 0
 				let totalCost: number | undefined
+				// A blocked stop can carry its usage on the error after the
+				// handler yielded the same usage. Record it once (#676).
+				let blockedUsageRecorded = false
 
 				// We can't use `api_req_finished` anymore since it's a unique case
 				// where it could come after a streaming message (i.e. in the middle
@@ -4326,6 +4329,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 								break
 							}
 							case "usage":
+								blockedUsageRecorded = true
 								inputTokens += chunk.inputTokens
 								outputTokens += chunk.outputTokens
 								cacheWriteTokens += chunk.cacheWriteTokens ?? 0
@@ -4778,10 +4782,12 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 					// so this settles as soon as the aborted stream does.
 					Promise.resolve(stream.return?.(undefined)).catch(() => {})
 
-					// A blocked stop carries its usage on the error. The consumer
-					// records the error copy only, once. Its read-ahead can drop
-					// the yielded usage chunk before it processes one (#676).
-					if (isBlockedFinishReasonError(error) && error.usage) {
+					// A blocked stop carries its usage on the error. Record
+					// that copy only when no usage chunk reached this loop.
+					// The read-ahead can drop the yielded copy, or the loop
+					// can process it first. One flag covers both orders (#676).
+					if (isBlockedFinishReasonError(error) && error.usage && !blockedUsageRecorded) {
+						blockedUsageRecorded = true
 						inputTokens += error.usage.inputTokens
 						outputTokens += error.usage.outputTokens
 						cacheWriteTokens += error.usage.cacheWriteTokens ?? 0
@@ -6194,7 +6200,7 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			// A blocked stop before the first chunk must not auto-retry under
 			// auto-approval: the same request can stop again, so ask first (#676).
 			// Keep the blocked error itself for the consumer catch. That catch
-			// records the error usage once and asks. Do not yield the usage here.
+			// records its usage once and asks. Do not yield the usage here.
 			if (isBlockedFinishReasonError(error)) {
 				throw error
 			}

@@ -450,6 +450,8 @@ export class GeminiHandler extends BaseProvider implements SingleCompletionHandl
 			let finalResponse: { responseId?: string } | undefined
 			let blockedFinishReason: string | undefined
 			let blockedFinishMessage: string | undefined
+			// Any yielded text, reasoning, or tool part counts as content.
+			// The catch-all OTHER check reads this flag after the yields.
 			let yieldedContent = false
 
 			// Gemini provides no call ID, so one is synthesized here. The
@@ -501,6 +503,7 @@ export class GeminiHandler extends BaseProvider implements SingleCompletionHandl
 							if (part.thought) {
 								// This is a thinking/reasoning part
 								if (part.text) {
+									yieldedContent = true
 									// Re-check before emitting: the consumer may have aborted
 									// while processing a previously yielded part of this chunk.
 									throwIfAborted(requestSignal)

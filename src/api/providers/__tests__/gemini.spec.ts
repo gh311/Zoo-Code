@@ -491,6 +491,21 @@ describe("GeminiHandler", () => {
 			expect(chunks).toContainEqual(expect.objectContaining({ type: "usage" }))
 		})
 
+		it("does not surface OTHER after reasoning only (issue #676 guard)", async () => {
+			mockGenerateContentStream.mockResolvedValue(
+				asyncStreamFrom([
+					{ candidates: [{ content: { parts: [{ thought: true, text: "thinking" }] } }] },
+					{ candidates: [{ finishReason: "OTHER", content: { parts: [] } }] },
+					{ usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 } },
+				]),
+			)
+
+			// Reasoning counts as delivered content for the OTHER guard.
+			const chunks = await collectStream(handler.createMessage(systemPrompt, blockedMessages))
+			expect(chunks).toContainEqual({ type: "reasoning", text: "thinking" })
+			expect(chunks).toContainEqual(expect.objectContaining({ type: "usage" }))
+		})
+
 		it("surfaces a prompt feedback block with no candidates (issue #676)", async () => {
 			mockGenerateContentStream.mockResolvedValue(
 				asyncStreamFrom([

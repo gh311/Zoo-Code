@@ -708,13 +708,23 @@ describe("Cline", () => {
 	})
 
 	// Issue #676: a Gemini blocked finish reason surfaces as an error.
-	// Task records the usage on the error once, then asks before any resend.
+	// Task records its usage once, then asks before any resend.
 	describe("gemini blocked finish reason (issue #676)", () => {
 		const blockedUsage = { type: "usage", inputTokens: 42, outputTokens: 3, totalCost: 0 } as const
 
 		async function* blockedStream(): AsyncGenerator<ApiStreamChunk> {
-			// The real handler yields usage before it throws. Task must not count
-			// that copy: it records the error copy (see the usage-row test).
+			// The real handler yields usage before it throws. The first-chunk
+			// read-ahead drops that copy, so Task records the error copy.
+			yield { ...blockedUsage } as ApiStreamChunk
+			throw new BlockedFinishReasonError(BLOCKED_FINISH_REASON_MESSAGE, blockedUsage)
+		}
+
+		async function* midStreamBlockedStream(): AsyncGenerator<ApiStreamChunk> {
+			// The handler yields text, then usage, then throws. The
+			// consumer read-ahead holds one chunk back, so the error can
+			// land before the yielded usage processes. One flag covers
+			// both orders: whichever copy lands first counts, once.
+			yield { type: "text", text: "partial" } as ApiStreamChunk
 			yield { ...blockedUsage } as ApiStreamChunk
 			throw new BlockedFinishReasonError(BLOCKED_FINISH_REASON_MESSAGE, blockedUsage)
 		}
@@ -774,6 +784,18 @@ describe("Cline", () => {
 			await task.recursivelyMakeClineRequests([{ type: "text", text: "write code" }])
 
 			// The stream yields usage and the error carries it. Count it once.
+			const apiReqRow = task.clineMessages.find((message) => message.say === "api_req_started")
+			expect(apiReqRow?.text).toContain('"tokensIn":42')
+			expect(apiReqRow?.text).not.toContain('"tokensIn":84')
+			expect(apiReqRow?.text).toContain('"tokensOut":3')
+		})
+
+		it("records mid-stream blocked-stop usage once on the request row", async () => {
+			const { task } = await runRealBlockedStream("noButtonClicked", () => midStreamBlockedStream())
+
+			await task.recursivelyMakeClineRequests([{ type: "text", text: "write code" }])
+
+			// Whichever copy lands first counts. The row shows 42 once.
 			const apiReqRow = task.clineMessages.find((message) => message.say === "api_req_started")
 			expect(apiReqRow?.text).toContain('"tokensIn":42')
 			expect(apiReqRow?.text).not.toContain('"tokensIn":84')
