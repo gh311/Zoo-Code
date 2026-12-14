@@ -404,7 +404,21 @@ describe("GeminiHandler", () => {
 		// surface the stop as an error so Task asks instead of retrying silent.
 		const blockedMessages: Anthropic.Messages.MessageParam[] = [{ role: "user", content: "Write code" }]
 
-		it.each(["SAFETY", "RECITATION", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "LANGUAGE", "OTHER"])(
+		it.each([
+			"SAFETY",
+			"RECITATION",
+			"PROHIBITED_CONTENT",
+			"BLOCKLIST",
+			"SPII",
+			"LANGUAGE",
+			"OTHER",
+			"MALFORMED_FUNCTION_CALL",
+			"UNEXPECTED_TOOL_CALL",
+			"IMAGE_SAFETY",
+			"IMAGE_PROHIBITED_CONTENT",
+			"IMAGE_RECITATION",
+			"IMAGE_OTHER",
+		])(
 			"surfaces blocked finish reason %s as an error naming the stop (issue #676)",
 			async (finishReason) => {
 				mockGenerateContentStream.mockResolvedValue(
@@ -422,7 +436,7 @@ describe("GeminiHandler", () => {
 			},
 		)
 
-		it("records blocked-stop usage on the thrown error (issue #676)", async () => {
+		it("yields the blocked-stop usage once and carries it on the error (issue #676)", async () => {
 			mockGenerateContentStream.mockResolvedValue(
 				asyncStreamFrom([
 					{ candidates: [{ finishReason: "SAFETY", content: { parts: [] } }] },
@@ -430,18 +444,67 @@ describe("GeminiHandler", () => {
 				]),
 			)
 
+			const chunks: unknown[] = []
 			let caught: unknown
 			try {
-				await collectStream(handler.createMessage(systemPrompt, blockedMessages))
+				for await (const chunk of handler.createMessage(systemPrompt, blockedMessages)) {
+					chunks.push(chunk)
+				}
 			} catch (error) {
 				caught = error
 			}
 
+			// Task records usage from the error only, once. The yielded copy can
+			// drop in its read-ahead loop, so the error must carry the same usage.
+			const usageChunks = chunks.filter(
+				(chunk) => (chunk as { type?: string }).type === "usage",
+			)
+			expect(usageChunks).toHaveLength(1)
 			expect(caught).toBeInstanceOf(Error)
 			expect((caught as { usage?: { inputTokens: number; outputTokens: number } }).usage).toMatchObject({
 				inputTokens: 42,
 				outputTokens: 3,
 			})
+		})
+
+		it("does not surface OTHER after content was delivered (issue #676 guard)", async () => {
+			mockGenerateContentStream.mockResolvedValue(
+				asyncStreamFrom([
+					{ candidates: [{ content: { parts: [{ text: "Done" }] } }] },
+					{ candidates: [{ finishReason: "OTHER", content: { parts: [] } }] },
+					{ usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 } },
+				]),
+			)
+
+			const chunks = await collectStream(handler.createMessage(systemPrompt, blockedMessages))
+			expect(chunks).toContainEqual({ type: "text", text: "Done" })
+		})
+
+		it("surfaces a prompt feedback block with no candidates (issue #676)", async () => {
+			mockGenerateContentStream.mockResolvedValue(
+				asyncStreamFrom([
+					{
+						promptFeedback: { blockReason: "SAFETY", blockReasonMessage: "prompt blocked" },
+					},
+					{ usageMetadata: { promptTokenCount: 42, candidatesTokenCount: 0 } },
+				]),
+			)
+
+			await expect(collectStream(handler.createMessage(systemPrompt, blockedMessages))).rejects.toThrow(
+				BLOCKED_FINISH_REASON_MESSAGE,
+			)
+		})
+
+		it("keeps a silent empty end on an unspecified prompt block reason (issue #676 guard)", async () => {
+			mockGenerateContentStream.mockResolvedValue(
+				asyncStreamFrom([
+					{ promptFeedback: { blockReason: "BLOCKED_REASON_UNSPECIFIED" } },
+					{ usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 0 } },
+				]),
+			)
+
+			const chunks = await collectStream(handler.createMessage(systemPrompt, blockedMessages))
+			expect(chunks.some((chunk) => chunk.type === "text")).toBe(false)
 		})
 
 		it("does not surface a clean STOP with text (issue #676 guard)", async () => {

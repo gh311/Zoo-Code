@@ -14,13 +14,32 @@ const BLOCKED_FINISH_REASONS: ReadonlySet<string> = new Set<string>([
 	"BLOCKLIST",
 	"SPII",
 	"LANGUAGE",
-	"OTHER",
 	"MALFORMED_FUNCTION_CALL",
 	"UNEXPECTED_TOOL_CALL",
+	"IMAGE_SAFETY",
+	"IMAGE_PROHIBITED_CONTENT",
+	"IMAGE_RECITATION",
+	"IMAGE_OTHER",
 ])
+
+// OTHER is the catch-all reason. It can end a complete response.
+const CATCH_ALL_FINISH_REASON = "OTHER"
 
 export function isBlockedFinishReason(finishReason: string | undefined): boolean {
 	return finishReason !== undefined && BLOCKED_FINISH_REASONS.has(finishReason)
+}
+
+export function isCatchAllFinishReason(finishReason: string | undefined): boolean {
+	return finishReason === CATCH_ALL_FINISH_REASON
+}
+
+/** True when a promptFeedback block reason must surface as a blocked stop. */
+export function isBlockedPromptReason(blockReason: string | undefined): boolean {
+	return (
+		blockReason !== undefined &&
+		blockReason !== "BLOCKED_REASON_UNSPECIFIED" &&
+		blockReason !== "NONE"
+	)
 }
 
 /** An error that carries the stopped response usage onto the request row. */

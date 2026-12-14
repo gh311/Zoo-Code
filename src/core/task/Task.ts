@@ -4778,8 +4778,9 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 					// so this settles as soon as the aborted stream does.
 					Promise.resolve(stream.return?.(undefined)).catch(() => {})
 
-					// A blocked stop carries its usage on the error. The loop reads
-					// the next chunk before it processes one, so record it here.
+					// A blocked stop carries its usage on the error. The consumer
+					// records the error copy only, once. Its read-ahead can drop
+					// the yielded usage chunk before it processes one (#676).
 					if (isBlockedFinishReasonError(error) && error.usage) {
 						inputTokens += error.usage.inputTokens
 						outputTokens += error.usage.outputTokens
@@ -6192,22 +6193,10 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			// note that this api_req_failed ask is unique in that we only present this option if the api hasn't streamed any content yet (ie it fails on the first chunk due), as it would allow them to hit a retry button. However if the api failed mid-stream, it could be in any arbitrary state where some tools may have executed, so that error is handled differently and requires cancelling the task entirely.
 			// A blocked stop before the first chunk must not auto-retry under
 			// auto-approval: the same request can stop again, so ask first (#676).
+			// Keep the blocked error itself for the consumer catch. That catch
+			// records the error usage once and asks. Do not yield the usage here.
 			if (isBlockedFinishReasonError(error)) {
-				if (error.usage) {
-					yield error.usage
-				}
-
-				const { response } = await this.ask("api_req_failed", error.message)
-
-				if (response !== "yesButtonClicked") {
-					throw new Error("API request failed")
-				}
-
-				await this.say("api_req_retried")
-
-				yield* this.attemptApiRequest(0, retryOptions)
-
-				return
+				throw error
 			}
 
 			if (autoApprovalEnabled) {

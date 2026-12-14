@@ -1,18 +1,21 @@
 ---- MODULE GeminiFinishReason ----
-\* Source: GeminiHandler.createMessage reads candidate.finishReason per chunk.
-\* Sink: the ApiStream and the Task empty-response retry in Task.ts.
+\* Source: GeminiHandler.createMessage reads candidate.finishReason and
+\*   promptFeedback.blockReason per chunk. It yields usage, then throws.
+\* Sink: Task.attemptApiRequest first-chunk ask and the consumer loop
+\*   usage recording in Task.ts.
 \* Failure: a blocked finish reason ends with no content chunks. The provider
 \*   yields usage only. Task reports the model response as empty.
-\* Failure: a blocked finish reason keeps its usage off the error row.
+\* Failure: a blocked finish reason keeps its usage off the request row, or
+\*   counts it twice (once from the stream, once from the error).
 \* Invariants: FilterStopSurfaced, NoSilentEmpty, UsageRecorded.
-\* Expected before the run: Raw fails FilterStopSurfaced and NoSilentEmpty.
+\* Expected before the run: Raw fails all three invariants.
 \* Replay: the provider test drives SAFETY with empty parts into createMessage.
 \*   The unfixed stream yields usage only. Task then shows the empty error.
-\* Result: GeminiFinishReason.cfg (fixed) passes in 28 distinct states.
-\* GeminiFinishReason.Raw.cfg fails FilterStopSurfaced. See check.sh output.
+\* Result: GeminiFinishReason.cfg (fixed) passes. Raw fails. See check.sh.
 \* Cost: each run is under 5 seconds by design. Agent time is not measured.
-\* Not modeled: prompt feedback blocks, candidate index, and tool-part errors.
-\* Code check: gemini.spec.ts proves the surfaced stop on the real handler.
+\* Not modeled: candidate index and tool-part errors.
+\* Code check: gemini.spec.ts and Task.spec.ts prove the surfaced stop and
+\*   the single usage record on the real handler and the real Task loop.
 EXTENDS Naturals
 CONSTANT Mode
 VARIABLES finish, content, usage, ended, surfaced, recorded, silent
@@ -43,7 +46,7 @@ End ==
     /\ surfaced' = IF Mode = "fixed"
                   THEN finish = "blocked"
                   ELSE FALSE
-    /\ recorded' = usage
+    /\ recorded' = IF Mode = "fixed" THEN usage ELSE FALSE
     /\ silent' = ~surfaced' /\ ~content /\ finish # "other_error"
     /\ UNCHANGED <<finish, content, usage>>
 Next == End

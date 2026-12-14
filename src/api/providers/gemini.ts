@@ -40,6 +40,8 @@ import {
 	BLOCKED_FINISH_REASON_MESSAGE,
 	BlockedFinishReasonError,
 	isBlockedFinishReason,
+	isBlockedPromptReason,
+	isCatchAllFinishReason,
 } from "./utils/gemini-finish-reason"
 
 type GeminiHandlerOptions = ApiHandlerOptions & {
@@ -448,6 +450,7 @@ export class GeminiHandler extends BaseProvider implements SingleCompletionHandl
 			let finalResponse: { responseId?: string } | undefined
 			let blockedFinishReason: string | undefined
 			let blockedFinishMessage: string | undefined
+			let yieldedContent = false
 
 			// Gemini provides no call ID, so one is synthesized here. The
 			// request-unique component keeps persisted pending-action IDs (#1714)
@@ -467,10 +470,21 @@ export class GeminiHandler extends BaseProvider implements SingleCompletionHandl
 					finalResponse = chunk as { responseId?: string }
 					// A blocked stop ends with empty content by design. Record it
 					// so the loop end can surface it instead of a silent empty (#676).
-					if (isBlockedFinishReason(chunk.candidates[0].finishReason)) {
-						blockedFinishReason = chunk.candidates[0].finishReason
+					// The catch-all OTHER can end a complete response. Surface it
+					// only when no content reached the consumer.
+					const finishReason = chunk.candidates[0].finishReason
+					if (
+						isBlockedFinishReason(finishReason) ||
+						(isCatchAllFinishReason(finishReason) && !yieldedContent)
+					) {
+						blockedFinishReason = finishReason
 						blockedFinishMessage = chunk.candidates[0].finishMessage
 					}
+				}
+				// A prompt block returns no candidates. Record it the same way.
+				if (chunk.promptFeedback && isBlockedPromptReason(chunk.promptFeedback.blockReason)) {
+					blockedFinishReason = chunk.promptFeedback.blockReason
+					blockedFinishMessage = chunk.promptFeedback.blockReasonMessage
 				}
 				// Process candidates and their parts to separate thoughts from content
 				if (chunk.candidates && chunk.candidates.length > 0) {
@@ -505,6 +519,7 @@ export class GeminiHandler extends BaseProvider implements SingleCompletionHandl
 									yield { type: "reasoning", text: part.text }
 								}
 							} else if (part.functionCall) {
+								yieldedContent = true
 								// Gemini sends complete function calls in a single chunk
 								// Emit as partial chunks for consistent handling with NativeToolCallParser
 								const callId = `${part.functionCall.name}-${toolCallRequestId}-${toolCallCounter}`
@@ -534,6 +549,7 @@ export class GeminiHandler extends BaseProvider implements SingleCompletionHandl
 							} else {
 								// This is regular content
 								if (part.text) {
+									yieldedContent = true
 									throwIfAborted(requestSignal)
 									yield { type: "text", text: part.text }
 								}
@@ -547,6 +563,7 @@ export class GeminiHandler extends BaseProvider implements SingleCompletionHandl
 				// chunk, and the top-of-loop check runs without a suspension point
 				// before it).
 				else if (chunk.text) {
+					yieldedContent = true
 					yield { type: "text", text: chunk.text }
 				}
 
@@ -596,8 +613,8 @@ export class GeminiHandler extends BaseProvider implements SingleCompletionHandl
 			}
 
 			// A blocked stop must surface as an error, not a silent empty stream.
-			// Yielded usage above already reached Task. Carry it on the error too
-			// so a first-chunk stop still records it before the ask (#676).
+			// The usage chunk above can drop in the consumer read-ahead loop.
+			// Carry the same usage on the error so Task records it once (#676).
 			if (blockedFinishReason) {
 				const detail = blockedFinishMessage ? ` (${blockedFinishReason}: ${blockedFinishMessage})` : ` (${blockedFinishReason})`
 				throw new BlockedFinishReasonError(

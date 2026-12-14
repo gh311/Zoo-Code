@@ -707,13 +707,15 @@ describe("Cline", () => {
 		})
 	})
 
-	// Issue #676: a Gemini blocked finish reason surfaces as an error. Task
-	// must ask before any resend, even with auto-approval on.
+	// Issue #676: a Gemini blocked finish reason surfaces as an error.
+	// Task records the usage on the error once, then asks before any resend.
 	describe("gemini blocked finish reason (issue #676)", () => {
 		const blockedUsage = { type: "usage", inputTokens: 42, outputTokens: 3, totalCost: 0 } as const
 
 		async function* blockedStream(): AsyncGenerator<ApiStreamChunk> {
-			yield* []
+			// The real handler yields usage before it throws. Task must not count
+			// that copy: it records the error copy (see the usage-row test).
+			yield { ...blockedUsage } as ApiStreamChunk
 			throw new BlockedFinishReasonError(BLOCKED_FINISH_REASON_MESSAGE, blockedUsage)
 		}
 
@@ -733,41 +735,48 @@ describe("Cline", () => {
 			return task
 		}
 
-		it("asks once instead of auto-retrying, even with auto-approval", async () => {
+		// Drive the real attemptApiRequest. Mocking it would bypass the ask branch.
+		async function runRealBlockedStream(askResponse: "yesButtonClicked" | "noButtonClicked", createImpl?: () => AsyncGenerator<ApiStreamChunk>) {
 			const task = await createAutoApprovedTask()
-			const askSpy = vi
-				.spyOn(task, "ask")
-				.mockResolvedValue({ response: "noButtonClicked" } satisfies TaskAskResult)
+			vi.spyOn(getTaskTestAccess(task), "getSystemPrompt").mockResolvedValue("mock system prompt")
+			const askSpy = vi.spyOn(task, "ask").mockResolvedValue({ response: askResponse } satisfies TaskAskResult)
 			const backoffSpy = vi.spyOn(getTaskTestAccess(task), "backoffAndAnnounce")
-			const attemptApiRequestSpy = vi.spyOn(task, "attemptApiRequest").mockImplementation(() => blockedStream())
+			const saySpy = vi.spyOn(task, "say")
+			let createCalls = 0
+			vi.spyOn(task.api, "createMessage").mockImplementation(() => {
+				createCalls++
+				return createImpl ? createImpl() : blockedStream()
+			})
+			return { task, askSpy, backoffSpy, saySpy, createCalls: () => createCalls }
+		}
+
+		it("asks once instead of auto-retrying, even with auto-approval", async () => {
+			const { task, askSpy, backoffSpy, createCalls } = await runRealBlockedStream("noButtonClicked")
 
 			await task.recursivelyMakeClineRequests([{ type: "text", text: "write code" }])
 
-			expect(attemptApiRequestSpy).toHaveBeenCalledOnce()
+			expect(createCalls()).toBe(1)
 			expect(backoffSpy).not.toHaveBeenCalled()
 			expect(askSpy).toHaveBeenCalledWith("api_req_failed", expect.stringContaining(BLOCKED_FINISH_REASON_MESSAGE))
 		})
 
 		it("shows no empty-response error for a blocked stop", async () => {
-			const task = await createAutoApprovedTask()
-			vi.spyOn(task, "ask").mockResolvedValue({ response: "noButtonClicked" } satisfies TaskAskResult)
-			const saySpy = vi.spyOn(task, "say")
-			vi.spyOn(task, "attemptApiRequest").mockImplementation(() => blockedStream())
+			const { task, saySpy } = await runRealBlockedStream("noButtonClicked")
 
 			await task.recursivelyMakeClineRequests([{ type: "text", text: "write code" }])
 
 			expect(saySpy).not.toHaveBeenCalledWith("error", "MODEL_NO_ASSISTANT_MESSAGES")
 		})
 
-		it("records blocked-stop usage on the request row", async () => {
-			const task = await createAutoApprovedTask()
-			vi.spyOn(task, "ask").mockResolvedValue({ response: "noButtonClicked" } satisfies TaskAskResult)
-			vi.spyOn(task, "attemptApiRequest").mockImplementation(() => blockedStream())
+		it("records blocked-stop usage once on the request row", async () => {
+			const { task } = await runRealBlockedStream("noButtonClicked")
 
 			await task.recursivelyMakeClineRequests([{ type: "text", text: "write code" }])
 
+			// The stream yields usage and the error carries it. Count it once.
 			const apiReqRow = task.clineMessages.find((message) => message.say === "api_req_started")
 			expect(apiReqRow?.text).toContain('"tokensIn":42')
+			expect(apiReqRow?.text).not.toContain('"tokensIn":84')
 			expect(apiReqRow?.text).toContain('"tokensOut":3')
 		})
 
@@ -787,29 +796,34 @@ describe("Cline", () => {
 			expect(attemptApiRequestSpy.mock.calls.slice(0, 2).map(([retryAttempt]) => retryAttempt)).toEqual([0, 0])
 		})
 
-		it("asks before any resend through the real first-chunk branch", async () => {
-			const task = await createAutoApprovedTask()
-			vi.spyOn(getTaskTestAccess(task), "getSystemPrompt").mockResolvedValue("mock system prompt")
-			const askSpy = vi
-				.spyOn(task, "ask")
-				.mockResolvedValue({ response: "noButtonClicked" } satisfies TaskAskResult)
-			const backoffSpy = vi.spyOn(getTaskTestAccess(task), "backoffAndAnnounce")
-			let createCalls = 0
-			vi.spyOn(task.api, "createMessage").mockImplementation(() => {
-				createCalls++
-				return blockedStream()
-			})
+		it("keeps the blocked error for the caller through the real first-chunk branch", async () => {
+			const { task, askSpy, backoffSpy, createCalls } = await runRealBlockedStream("noButtonClicked")
 
 			const drain = async () => {
 				for await (const _chunk of task.attemptApiRequest(0)) {
 					// Consume until the blocked error surfaces.
 				}
 			}
-			await expect(drain()).rejects.toThrow("API request failed")
+			await expect(drain()).rejects.toThrow(BLOCKED_FINISH_REASON_MESSAGE)
 
-			expect(createCalls).toBe(1)
+			expect(createCalls()).toBe(1)
 			expect(backoffSpy).not.toHaveBeenCalled()
-			expect(askSpy).toHaveBeenCalledWith("api_req_failed", expect.stringContaining(BLOCKED_FINISH_REASON_MESSAGE))
+			expect(askSpy).not.toHaveBeenCalled()
+		})
+		it("keeps the blocked error for the caller after a mid-stream stop", async () => {
+			async function* partialBlockedStream(): AsyncGenerator<ApiStreamChunk> {
+				yield { type: "text", text: "partial" }
+				throw new BlockedFinishReasonError(BLOCKED_FINISH_REASON_MESSAGE, blockedUsage)
+			}
+			const { task, askSpy } = await runRealBlockedStream("noButtonClicked", () => partialBlockedStream())
+
+			const drain = async () => {
+				for await (const _chunk of task.attemptApiRequest(0)) {
+					// Consume until the blocked error surfaces.
+				}
+			}
+			await expect(drain()).rejects.toThrow(BLOCKED_FINISH_REASON_MESSAGE)
+			expect(askSpy).not.toHaveBeenCalled()
 		})
 	})
 
