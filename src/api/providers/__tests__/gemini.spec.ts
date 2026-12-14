@@ -471,8 +471,10 @@ describe("GeminiHandler", () => {
 				]),
 			)
 
+			// Completion matters: a throw after the text chunk masks the answer.
 			const chunks = await collectStream(handler.createMessage(systemPrompt, blockedMessages))
 			expect(chunks).toContainEqual({ type: "text", text: "Done" })
+			expect(chunks).toContainEqual(expect.objectContaining({ type: "usage" }))
 		})
 
 		it("does not surface OTHER when the same chunk carries text (issue #676 guard)", async () => {
@@ -483,8 +485,10 @@ describe("GeminiHandler", () => {
 				]),
 			)
 
+			// Completion matters: a throw after the text chunk masks the answer.
 			const chunks = await collectStream(handler.createMessage(systemPrompt, blockedMessages))
 			expect(chunks).toContainEqual({ type: "text", text: "Done" })
+			expect(chunks).toContainEqual(expect.objectContaining({ type: "usage" }))
 		})
 
 		it("surfaces a prompt feedback block with no candidates (issue #676)", async () => {
