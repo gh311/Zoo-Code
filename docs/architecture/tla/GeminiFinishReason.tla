@@ -18,7 +18,11 @@
 \* Replay: the provider test drives SAFETY with empty parts into createMessage.
 \*   The unfixed stream yields usage only. Task then shows the empty error.
 \*   The OTHER-with-text test drives the same-chunk order on the real handler.
-\* Result: GeminiFinishReason.cfg (fixed) passes. Raw fails. See check.sh.
+\* Result: GeminiFinishReason.cfg (fixed) passes (28 distinct states).
+\*   Raw fails (22 states). check.sh stops DFS at the first violation.
+\*   The fixed count is 28, not 40: TLC merges end states that share
+\*   (finish, content, usage, ended=..., surfaced, recorded, silent)
+\*   across the two Init source states for 12 of the 20 tuples.
 \* Cost: each run is under 5 seconds by design. Agent time is not measured.
 \* Not modeled: candidate index and tool-part errors.
 \* Code check: gemini.spec.ts and Task.spec.ts prove the surfaced stop and
@@ -65,8 +69,7 @@ FilterStopSurfaced == ended /\ finish = "blocked" => surfaced
 \* Safety Rule 2: a blocked stop never ends silent and empty.
 NoSilentEmpty == ended /\ finish = "blocked" => ~silent
 \* Safety Rule 3: delivered usage reaches the request row after the end.
-Ended == ended /\ finish # "other_error"
-UsageRecorded == Ended => recorded = usage
+UsageRecorded == ended => recorded = usage
 \* Safety Rule 4: a catch-all stop after content never masks the answer.
 CatchAllGuarded == ended /\ finish = "other_error" /\ content => ~surfaced
 ====
