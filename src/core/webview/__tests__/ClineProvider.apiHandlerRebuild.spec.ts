@@ -619,7 +619,7 @@ describe("ClineProvider - API Handler Rebuild Guard", () => {
 			expect(provider["providerSettingsManager"].saveConfig).not.toHaveBeenCalled()
 		})
 
-		test("restores the previous profile when activation fails after the new profile was saved", async () => {
+		test("reports a partial write without restoring stale named-profile data", async () => {
 			const manager = provider["providerSettingsManager"]
 			vi.mocked(manager.setModeConfig).mockRejectedValueOnce(new Error("activation failed"))
 
@@ -628,11 +628,11 @@ describe("ClineProvider - API Handler Rebuild Guard", () => {
 			})
 
 			const saved = vi.mocked(manager.saveConfig).mock.calls.map(([, config]) => config.openRouterModelId)
-			expect(saved).toEqual(["anthropic/claude", "openai/gpt-4"])
-			expect(vscode.window.showErrorMessage).toHaveBeenCalledWith("errors.create_api_config")
+			expect(saved).toEqual(["anthropic/claude"])
+			expect(vscode.window.showErrorMessage).toHaveBeenCalledWith("errors.update_profile_model_partial")
 		})
 
-		test("reports a partial state when the previous profile cannot be restored", async () => {
+		test("reports partial storage failure without a destructive rollback", async () => {
 			const manager = provider["providerSettingsManager"]
 			vi.mocked(manager.setModeConfig).mockRejectedValue(new Error("activation failed"))
 
@@ -640,6 +640,59 @@ describe("ClineProvider - API Handler Rebuild Guard", () => {
 				openRouterModelId: "anthropic/claude",
 			})
 
+			expect(vscode.window.showErrorMessage).toHaveBeenCalledWith("errors.update_profile_model_partial")
+		})
+
+		test("lets a later successful edit persist after a failed edit", async () => {
+			const manager = provider["providerSettingsManager"]
+			vi.mocked(manager.setModeConfig).mockRejectedValueOnce(new Error("activation failed"))
+
+			await provider.updateProfileModel("test-config", providerIdentifiers.openrouter, {
+				openRouterModelId: "anthropic/claude",
+			})
+			await provider.updateProfileModel("test-config", providerIdentifiers.openrouter, {
+				openRouterModelId: "anthropic/claude",
+			})
+
+			const saved = vi.mocked(manager.saveConfig).mock.calls.map(([, config]) => config.openRouterModelId)
+			expect(saved).toEqual(["anthropic/claude", "anthropic/claude"])
+			expect(provider.contextProxy.getProviderSettings().openRouterModelId).toBe("anthropic/claude")
+		})
+
+		it.each([
+			[
+				"named",
+				(manager: (typeof provider)["providerSettingsManager"]) =>
+					vi.mocked(manager.saveConfig).mockRejectedValueOnce(new Error("named write failed")),
+			],
+			[
+				"mode",
+				(manager: (typeof provider)["providerSettingsManager"]) =>
+					vi.mocked(manager.setModeConfig).mockRejectedValueOnce(new Error("mode write failed")),
+			],
+			[
+				"metadata",
+				(manager: (typeof provider)["providerSettingsManager"]) =>
+					vi.mocked(manager.listConfig).mockRejectedValueOnce(new Error("metadata write failed")),
+			],
+			[
+				"active",
+				() =>
+					vi
+						.spyOn(provider.contextProxy, "setProviderSettings")
+						.mockRejectedValueOnce(new Error("active write failed")),
+			],
+		])("reports a partial write and issues no stale save when the %s store fails", async (_boundary, inject) => {
+			const manager = provider["providerSettingsManager"]
+			inject(manager)
+
+			await provider.updateProfileModel("test-config", providerIdentifiers.openrouter, {
+				openRouterModelId: "anthropic/claude",
+			})
+
+			const saved = vi.mocked(manager.saveConfig).mock.calls.map(([, config]) => config.openRouterModelId)
+			expect(saved).toEqual(["anthropic/claude"])
+			expect(provider.contextProxy.getProviderSettings().openRouterModelId).not.toBe("anthropic/claude")
 			expect(vscode.window.showErrorMessage).toHaveBeenCalledWith("errors.update_profile_model_partial")
 		})
 
@@ -762,41 +815,41 @@ describe("ClineProvider - API Handler Rebuild Guard", () => {
 			}
 		})
 
-		test("waits for every activation write before restoring the previous profile", async () => {
+		test("keeps the active record unchanged when a mode write fails and never rolls back named data", async () => {
 			const manager = provider["providerSettingsManager"]
 			const events: string[] = []
-			let releaseContext!: () => void
-			const contextWrite = new Promise<void>((resolve) => {
-				releaseContext = resolve
-			})
-			vi.mocked(manager.setModeConfig).mockImplementationOnce(async () => {
-				events.push("activation:failed")
-				throw new Error("activation failed")
-			})
-			vi.spyOn(provider.contextProxy, "setProviderSettings").mockImplementationOnce(async () => {
-				await contextWrite
-				events.push("context:written")
-			})
 			vi.mocked(manager.saveConfig).mockImplementation(async (_name, config) => {
 				events.push(`save:${config.openRouterModelId}`)
 				return "test-id"
 			})
+			vi.mocked(manager.setModeConfig).mockImplementationOnce(async () => {
+				expect(provider.contextProxy.getProviderSettings().openRouterModelId).not.toBe("anthropic/claude")
+				events.push("mode:failed")
+				throw new Error("mode write failed")
+			})
 
-			const update = provider.updateProfileModel("test-config", providerIdentifiers.openrouter, {
+			await provider.updateProfileModel("test-config", providerIdentifiers.openrouter, {
 				openRouterModelId: "anthropic/claude",
 			})
-			await vi.waitFor(() => expect(events).toContain("activation:failed"))
-			expect(events).not.toContain("save:openai/gpt-4")
 
-			releaseContext()
-			await update
+			expect(events).toEqual(["save:anthropic/claude", "mode:failed"])
+			expect(vscode.window.showErrorMessage).toHaveBeenCalledWith("errors.update_profile_model_partial")
+		})
 
-			expect(events).toEqual([
-				"save:anthropic/claude",
-				"activation:failed",
-				"context:written",
-				"save:openai/gpt-4",
-			])
+		test("does not publish the live handler when a supporting store fails", async () => {
+			const manager = provider["providerSettingsManager"]
+			vi.mocked(manager.setModeConfig).mockRejectedValueOnce(new Error("mode write failed"))
+			const mockTask = new Task({ ...defaultTaskOptions })
+			mockTask.api = {
+				getModel: vi.fn().mockReturnValue({ id: "openai/gpt-4", info: { contextWindow: 128000 } }),
+			} as unknown as typeof mockTask.api
+			await provider.addClineToStack(mockTask)
+
+			await provider.updateProfileModel("test-config", providerIdentifiers.openrouter, {
+				openRouterModelId: "anthropic/claude",
+			})
+
+			expect(mockTask.updateApiConfiguration).not.toHaveBeenCalled()
 		})
 
 		test("rejects a model that the organization allow-list forbids", async () => {

@@ -2369,22 +2369,10 @@ export class ClineProvider
 
 					if (signal.aborted) return
 
-					try {
-						await this.persistProviderProfile(name, merged as ProviderSettings, true, signal)
-					} catch (persistError) {
-						// Saving and activating are separate writes. Put the previous profile back so
-						// storage, context settings, and the task do not disagree about the model.
-						try {
-							await this.persistProviderProfile(name, stored as ProviderSettings, true, signal)
-						} catch (restoreError) {
-							partialState = true
-							this.log(
-								`Error restoring profile after failed model update: ${JSON.stringify(restoreError, Object.getOwnPropertyNames(restoreError), 2)}`,
-							)
-						}
-
-						throw persistError
-					}
+					// Do not restore the older snapshot: a concurrent edit may hold newer settings.
+					await this.persistProviderProfile(name, merged as ProviderSettings, true, signal, () => {
+						partialState = true
+					})
 				},
 				{ runToCompletion: true },
 			)
@@ -2406,48 +2394,30 @@ export class ClineProvider
 		providerSettings: ProviderSettings,
 		activate: boolean,
 		signal: AbortSignal,
+		onWriteStarted?: () => void,
 	): Promise<string | undefined> {
-		// TODO: Do we need to be calling `activateProfile`? It's not
-		// clear to me what the source of truth should be; in some cases
-		// we rely on the `ContextProxy`'s data store and in other cases
-		// we rely on the `ProviderSettingsManager`'s data store. It might
-		// be simpler to unify these two.
+		if (signal.aborted) return undefined
+
+		const { mode } = await this.getState()
+
+		if (signal.aborted) return undefined
+
+		onWriteStarted?.()
+
 		const id = await this.providerSettingsManager.saveConfig(name, providerSettings)
 
 		if (signal.aborted) return id
 
 		if (activate) {
-			const { mode } = await this.getState()
+			// Supporting stores run before the active settings and the live handler,
+			// so a failed supporting write never publishes the new active model.
+			await this.setModeConfig(mode, id)
+			await this.updateGlobalState("listApiConfigMeta", await this.providerSettingsManager.listConfig())
+			await this.updateGlobalState("currentApiConfigName", name)
+			await this.contextProxy.setProviderSettings(providerSettings)
 
 			if (signal.aborted) return id
 
-			// These promises do the following:
-			// 1. Adds or updates the list of provider profiles.
-			// 2. Sets the current provider profile.
-			// 3. Sets the current mode's provider profile.
-			// 4. Copies the provider settings to the context.
-			//
-			// Note: 1, 2, and 4 can be done in one `ContextProxy` call:
-			// this.contextProxy.setValues({ ...providerSettings, listApiConfigMeta: ..., currentApiConfigName: ... })
-			// We should probably switch to that and verify that it works.
-			// I left the original implementation in just to be safe.
-			// `allSettled` so a caller that rolls back after a failure never races a write still in flight.
-			const activationResults = await Promise.allSettled([
-				this.updateGlobalState("listApiConfigMeta", await this.providerSettingsManager.listConfig()),
-				this.updateGlobalState("currentApiConfigName", name),
-				this.setModeConfig(mode, id),
-				this.contextProxy.setProviderSettings(providerSettings),
-			])
-			const failedActivation = activationResults.find(
-				(result): result is PromiseRejectedResult => result.status === "rejected",
-			)
-
-			if (failedActivation) throw failedActivation.reason
-
-			if (signal.aborted) return id
-
-			// Change the provider for the current task.
-			// TODO: We should rename `buildApiHandler` for clarity (e.g. `getProviderClient`).
 			this.updateTaskApiHandlerIfNeeded(providerSettings, { forceRebuild: true })
 
 			// Keep the current task's sticky provider profile in sync with the newly-activated profile.
